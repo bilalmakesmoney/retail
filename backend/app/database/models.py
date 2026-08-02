@@ -72,3 +72,13 @@ class PredictionRecord(Base):
     prediction_date = Column(Date, nullable=False)
 
     created_at = Column(DateTime, default=datetime.utcnow)
+
+    explanation = Column(String, nullable=True)
+
+
+class UploadLog(Base):
+    __tablename__ = "upload_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    filename = Column(String, nullable=True)
+    uploaded_at = Column(DateTime, default=datetime.utcnow)

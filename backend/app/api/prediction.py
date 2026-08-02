@@ -44,6 +44,67 @@ def sales_to_dataframe(records: list[SaleRecord]) -> pd.DataFrame:
     )
 
 
+def generate_predictions_for_all_dates(db: Session):
+    # pyrefly: ignore [missing-import]
+    from sqlalchemy import func
+    
+    all_sales = db.query(SaleRecord).all()
+    if not all_sales:
+        return [], date.today() + timedelta(days=1)
+
+    df_all = sales_to_dataframe(all_sales)
+    
+    distinct_dates_tuples = db.query(SaleRecord.sale_date).distinct().order_by(SaleRecord.sale_date).all()
+    parsed_dates = []
+    for d in distinct_dates_tuples:
+        val = d[0]
+        if val is not None:
+            if isinstance(val, str):
+                parsed_dates.append(date.fromisoformat(val))
+            else:
+                parsed_dates.append(val)
+                
+    if not parsed_dates:
+        return [], date.today() + timedelta(days=1)
+        
+    max_d = max(parsed_dates)
+    tomorrow = max_d + timedelta(days=1)
+    
+    target_dates = sorted(list(set(parsed_dates + [tomorrow])))
+    if len(target_dates) > 21:
+        target_dates = target_dates[-21:]
+    batch_time = datetime.utcnow()
+    
+    db.query(PredictionRecord).delete()
+    db.flush()
+
+    latest_preds = []
+    for target_d in target_dates:
+        df_sub = df_all[df_all["sale_date"] <= target_d] if target_d <= max_d else df_all
+        if df_sub.empty:
+            df_sub = df_all
+            
+        preds = run_predictions(df_sub, prediction_date=target_d)
+        if target_d == tomorrow:
+            latest_preds = preds
+
+        for pred in preds:
+            db.add(PredictionRecord(
+                product_name=pred["product_name"],
+                sku=pred["sku"],
+                category=pred["category"],
+                predicted_demand=pred["predicted_demand"],
+                recommended_order=pred["recommended_order"],
+                current_stock=pred["current_stock"],
+                confidence=pred["confidence"],
+                prediction_date=target_d,
+                created_at=batch_time,
+                explanation=pred.get("explanation")
+            ))
+    db.commit()
+    return latest_preds, tomorrow
+
+
 @router.post(
     "",
     response_model=PredictionResponse,
@@ -52,7 +113,7 @@ def generate_predictions(
     db: Session = Depends(get_db),
     prediction_date: date | None = Query(
         default=None,
-        description="Forecast date (defaults to tomorrow)",
+        description="Forecast date (defaults to day after max sales date)",
     ),
 ):
 
@@ -65,25 +126,14 @@ def generate_predictions(
             detail="No sales data found. Upload a CSV first.",
         )
 
-    target_date = prediction_date or (
-        date.today() + timedelta(days=1)
-    )
-
-    dataframe = sales_to_dataframe(
-        sales
-    )
-
-    predictions = run_predictions(
-        dataframe,
-        prediction_date=target_date,
-    )
-
-    batch_time = datetime.utcnow()
-
-    for prediction in predictions:
-
-        db.add(
-            PredictionRecord(
+    if prediction_date:
+        dataframe = sales_to_dataframe(sales)
+        predictions = run_predictions(dataframe, prediction_date=prediction_date)
+        batch_time = datetime.utcnow()
+        db.query(PredictionRecord).filter(PredictionRecord.prediction_date == prediction_date).delete()
+        db.flush()
+        for prediction in predictions:
+            db.add(PredictionRecord(
                 product_name=prediction["product_name"],
                 sku=prediction["sku"],
                 category=prediction["category"],
@@ -91,12 +141,14 @@ def generate_predictions(
                 recommended_order=prediction["recommended_order"],
                 current_stock=prediction["current_stock"],
                 confidence=prediction["confidence"],
-                prediction_date=target_date,
+                prediction_date=prediction_date,
                 created_at=batch_time,
-            )
-        )
-
-    db.commit()
+                explanation=prediction.get("explanation"),
+            ))
+        db.commit()
+        target_date = prediction_date
+    else:
+        predictions, target_date = generate_predictions_for_all_dates(db)
 
     return PredictionResponse(
         prediction_date=target_date,
@@ -110,6 +162,36 @@ def generate_predictions(
             for item in predictions
         ],
     )
+
+
+@router.post("/train")
+def train_models_endpoint(db: Session = Depends(get_db)):
+    sales = db.query(SaleRecord).all()
+    if not sales:
+        raise HTTPException(
+            status_code=404,
+            detail="No sales data found in the database. Upload a sales CSV first.",
+        )
+    
+    # Clear old model pkl files to force fresh retraining
+    from pathlib import Path
+    model_dir = Path("app/ml/models")
+    if model_dir.exists():
+        for p in model_dir.glob("*.pkl"):
+            try:
+                p.unlink()
+            except Exception:
+                pass
+                
+    preds, target_date = generate_predictions_for_all_dates(db)
+    products_count = db.query(SaleRecord.product_name).distinct().count()
+    
+    return {
+        "success": True,
+        "message": f"Successfully trained XGBoost models for {products_count} products.",
+        "forecast_date": str(target_date),
+        "total_predictions": len(preds)
+    }
 
 
 @router.get(
@@ -148,20 +230,31 @@ def latest_predictions(
         .all()
     )
 
-    predictions = [
-        ProductPrediction(
-            product_name=item.product_name,
-            sku=item.sku,
-            category=item.category,
-            predicted_demand=item.predicted_demand,
-            recommended_order=item.recommended_order,
-            current_stock=item.current_stock,
-            reorder_point=None,
-            confidence=item.confidence,
-            model_type="stored",
+    # pyrefly: ignore [missing-import]
+    from app.services.risk_engine import RiskEngine
+
+    reorders = {r.product_name: r.reorder_point for r in db.query(SaleRecord.product_name, SaleRecord.reorder_point).distinct().all() if r.reorder_point is not None}
+
+    predictions = []
+    for item in batch:
+        rp = reorders.get(item.product_name)
+        risk_info = RiskEngine.analyze(item.predicted_demand, item.current_stock)
+        predictions.append(
+            ProductPrediction(
+                product_name=item.product_name,
+                sku=item.sku,
+                category=item.category,
+                predicted_demand=item.predicted_demand,
+                recommended_order=item.recommended_order,
+                current_stock=item.current_stock,
+                reorder_point=rp,
+                confidence=item.confidence,
+                model_type="stored",
+                risk=risk_info["risk"],
+                risk_message=risk_info["message"],
+                severity=risk_info["severity"]
+            )
         )
-        for item in batch
-    ]
 
     return PredictionResponse(
         prediction_date=latest.prediction_date,

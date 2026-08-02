@@ -14,6 +14,10 @@ class ProductPrediction(BaseModel):
     reorder_point: int | None = None
     confidence: float = Field(ge=0, le=100)
     model_type: str
+    risk: str | None = None
+    risk_message: str | None = None
+    severity: str | None = None
+    explanation: str | None = None
 
 
 class PredictionResponse(BaseModel):

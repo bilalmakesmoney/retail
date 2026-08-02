@@ -61,3 +61,25 @@ def get_insights():
             "top_product": top_product,
         },
     }
+
+
+# pyrefly: ignore [missing-import]
+from pydantic import BaseModel
+
+class ChatRequest(BaseModel):
+    message: str
+
+@router.post("/assistant")
+def chat_assistant(req: ChatRequest):
+    # pyrefly: ignore [missing-import]
+    from app.services.assistant_engine import AssistantEngine
+    db = SessionLocal()
+    try:
+        result = AssistantEngine.answer_question(req.message, db)
+        return {
+            "success": True,
+            "reply": result["reply"],
+            "suggested_questions": result.get("suggested_questions", [])
+        }
+    finally:
+        db.close()

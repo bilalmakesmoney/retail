@@ -18,6 +18,11 @@ from app.api.recommendations import router as recommendations_router
 # pyrefly: ignore [missing-import]
 from app.api.insights import router as insights_router
 
+from app.database.database import engine, Base
+import app.database.models
+
+Base.metadata.create_all(bind=engine)
+
 app = FastAPI(
     title="RetailPilot AI",
     description="AI-powered inventory demand forecasting and smart order recommendation system.",

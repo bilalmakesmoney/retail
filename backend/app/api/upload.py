@@ -322,8 +322,29 @@ async def upload_sales_csv(
         for _, row in dataframe.iterrows()
     ]
 
-    db.bulk_save_objects(records)
+    # Clear cached model pkl files to force retraining from scratch on the new dataset
+    from pathlib import Path
+    model_dir = Path("app/ml/models")
+    if model_dir.exists():
+        for p in model_dir.glob("*.pkl"):
+            try:
+                p.unlink()
+            except Exception:
+                pass
 
+    # Remove existing sales records for matching (sale_date, product_name) to avoid duplicates
+    for rec in records:
+        db.query(SaleRecord).filter(
+            SaleRecord.sale_date == rec.sale_date,
+            SaleRecord.product_name == rec.product_name
+        ).delete()
+    db.flush()
+
+    db.bulk_save_objects(records)
+    # Track upload history
+    # pyrefly: ignore [missing-import]
+    from app.database.models import UploadLog
+    db.add(UploadLog(filename=file.filename))
     db.commit()
 
     dates = [
@@ -335,6 +356,14 @@ async def upload_sales_csv(
         record.product_name
         for record in records
     }
+
+    # Automatically generate predictions for all dates in dataset + next day
+    try:
+        # pyrefly: ignore [missing-import]
+        from app.api.prediction import generate_predictions_for_all_dates
+        generate_predictions_for_all_dates(db)
+    except Exception as exc:
+        print(f"[Upload] Auto-forecast error: {exc}")
 
     return UploadResponse(
         message="Sales data uploaded successfully.",

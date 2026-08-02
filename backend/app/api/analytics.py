@@ -84,13 +84,18 @@ def top_selling_products(db: Session = Depends(get_db)):
 
 @router.get("/inventory-status")
 def inventory_status(db: Session = Depends(get_db)):
+    max_date = db.query(func.max(SaleRecord.sale_date)).scalar()
+    if not max_date:
+        return []
 
     rows = (
         db.query(
             SaleRecord.product_name,
-            SaleRecord.current_stock,
-            SaleRecord.reorder_point,
+            func.max(SaleRecord.current_stock).label("current_stock"),
+            func.max(SaleRecord.reorder_point).label("reorder_point"),
         )
+        .filter(SaleRecord.sale_date == max_date)
+        .group_by(SaleRecord.product_name)
         .all()
     )
 
