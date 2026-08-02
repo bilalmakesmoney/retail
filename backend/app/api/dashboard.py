@@ -193,18 +193,20 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
 
     # Accuracy calculation based on latest predictions
     def get_prediction_accuracy(target_date):
-        # Find the most recent prediction date up to target_date
-        recent_date = db.query(func.max(PredictionRecord.prediction_date)).filter(PredictionRecord.prediction_date <= target_date).scalar()
-        if not recent_date:
-            return 0.0
-        preds = db.query(PredictionRecord).filter(PredictionRecord.prediction_date == recent_date).order_by(PredictionRecord.created_at.desc()).all()
-        # Deduplicate by product
+        preds = db.query(PredictionRecord).filter(PredictionRecord.prediction_date == target_date).order_by(PredictionRecord.created_at.desc()).all()
+        if not preds:
+            recent_date = db.query(func.max(PredictionRecord.prediction_date)).filter(PredictionRecord.prediction_date <= target_date).scalar()
+            if recent_date:
+                preds = db.query(PredictionRecord).filter(PredictionRecord.prediction_date == recent_date).order_by(PredictionRecord.created_at.desc()).all()
+            else:
+                return 0.0
         unique_preds = []
         seen = set()
         for p in preds:
             if p.product_name not in seen:
                 seen.add(p.product_name)
                 unique_preds.append(p)
+
         errors = []
         for p in unique_preds:
             sale = db.query(
@@ -212,8 +214,9 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
                 func.max(SaleRecord.quantity_sold).label("quantity_sold")
             ).filter(
                 SaleRecord.product_name == p.product_name,
-                SaleRecord.sale_date == recent_date
+                SaleRecord.sale_date == target_date
             ).group_by(SaleRecord.product_name).first()
+
             if sale and sale.quantity_sold > 0:
                 err = abs(p.predicted_demand - sale.quantity_sold) / sale.quantity_sold
                 errors.append(err)
